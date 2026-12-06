@@ -123,3 +123,4 @@ critic for three rounds reported the weapon as "untextured". It wasn't — it wa
 specular-dominated, with the diffuse term measured at L=26 against a shipped L=67.
 Prior rounds had been crushing albedos to fight bright-part complaints, which killed
 diffuse and made it worse. The fix was the opposite of what was asked for.
+"# overwatch-kathmandu" 
