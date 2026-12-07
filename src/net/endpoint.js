@@ -24,6 +24,7 @@ const q = (room) => (room ? `?room=${encodeURIComponent(room)}` : '');
 
 export const mpSocketUrl = (room) => `${wsBase()}/mp${q(room)}`;
 export const mpInfoUrl = (room) => `${httpBase()}/mp/info${q(room)}`;
+export const mpRoomsUrl = () => `${httpBase()}/mp/rooms`;
 
 /** Normalise a typed room code: A-Z / 0-9, 3..8 chars, or '' (the public match). */
 export function cleanRoom(code) {

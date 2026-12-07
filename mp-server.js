@@ -528,6 +528,23 @@ export function attachMultiplayer(httpServer, middlewares, opts = {}) {
   };
   middlewares?.use?.('/mp/info', info);
 
+  // GET /mp/rooms: every room with someone in it (plus the public one), so the
+  // menu can list them and anyone can join without an invite link
+  const list = (req, res) => {
+    const out = [];
+    for (const [code, r] of rooms) {
+      if (code !== PUBLIC_ROOM && !r.size) continue;
+      const i = r.info();
+      out.push({ room: code, players: i.players, max: i.max, mode: i.mode, map: i.map, state: i.state, left: i.left });
+    }
+    out.sort((a, b) => (a.room === PUBLIC_ROOM ? -1 : b.room === PUBLIC_ROOM ? 1 : b.players - a.players));
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end(JSON.stringify({ rooms: out }));
+  };
+  middlewares?.use?.('/mp/rooms', list);
+
   httpServer.on('upgrade', (req, socket, head) => {
     if (!req.url?.startsWith('/mp')) return; // leave Vite's HMR socket alone
     if (!originOk(req.headers.origin)) {
@@ -544,7 +561,7 @@ export function attachMultiplayer(httpServer, middlewares, opts = {}) {
     r.wss.handleUpgrade(req, socket, head, (ws) => r.wss.emit('connection', ws, req));
   });
 
-  return { info, rooms };
+  return { info, list, rooms };
 }
 
 /** Vite plugin: the same server inside `npm run dev` / `host` / `online`. */

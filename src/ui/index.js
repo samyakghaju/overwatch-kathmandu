@@ -426,9 +426,29 @@ export class UiSystem {
     // ---- pause -----------------------------------------------------------
     if (ctx.input.enabled && !ctx.input.frozen) {
       if (ctx.input.actionPressed('pause')) this.menu.toggle();
-      // Losing pointer lock mid-match is the same intent as pressing Escape.
-      if (ctx.input.pointerLocked) this._hadPointerLock = true;
-      else if (this._hadPointerLock && !this.menu.open) {
+      // RIGHT SHIFT: free the mouse without pausing (sprint is Left Shift), and
+      // press again — or click — to take it back.
+      if (ctx.input.pressed('ShiftRight') && !this.menu.open) {
+        if (ctx.input.pointerLocked) {
+          this._freeCursor = true;
+          this._freeUnlocked = false;
+          document.exitPointerLock?.();
+          this.banner?.show?.('MOUSE FREE', 'RIGHT SHIFT OR CLICK TO AIM AGAIN', 1.6);
+        } else ctx.input.requestPointerLock();
+      }
+      // Losing pointer lock mid-match is the same intent as pressing Escape —
+      // unless the player freed the mouse on purpose. (The lock is released
+      // asynchronously, so "free" only ends once we have seen it unlocked and
+      // then locked again.)
+      if (ctx.input.pointerLocked) {
+        if (!this._freeCursor) this._hadPointerLock = true;
+        else if (this._freeUnlocked) {
+          this._freeCursor = false;
+          this._hadPointerLock = true;
+        }
+      } else if (this._freeCursor) {
+        this._freeUnlocked = true;
+      } else if (this._hadPointerLock && !this.menu.open) {
         this._hadPointerLock = false;
         this.menu.show();
       }

@@ -28,6 +28,7 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
   if (path === '/mp/info') return mp.info(req, res);
+  if (path === '/mp/rooms') return mp.list(req, res);
   if (path === '/' || path === '/health') {
     let players = 0;
     for (const r of mp.rooms.values()) players += r.size;
