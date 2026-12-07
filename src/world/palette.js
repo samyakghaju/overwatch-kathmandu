@@ -36,6 +36,21 @@ export const PALETTE = {
     surface: 'plaster',
     opts: { vertexMasks: true, tint: 0xd8d2c4, scale: 1.9, weather: [0.3, 0.35, 0.9, 0.5] },
   },
+  /** BOUDHANATH — the fresh lime wash on the stupa dome, whiter than old plaster. */
+  dome_lime: {
+    name: 'plaster',
+    surface: 'plaster',
+    opts: { vertexMasks: true, tint: 0xe6e1d4, scale: 1.6, weather: [0.35, 0.4, 1.1, 0.5] },
+  },
+  /**
+   * BOUDHANATH — the mandala terrace tops: lime render stained rust-brown by
+   * monsoon run-off and the saffron water pilgrims throw over the stupa.
+   */
+  plaster_terracotta: {
+    name: 'plaster',
+    surface: 'plaster',
+    opts: { vertexMasks: true, tint: 0x9c5b45, scale: 2.6, weather: [0.5, 0.45, 1.2, 0.6] },
+  },
   /**
    * NEPAL — Newari brick. The Kathmandu valley's old towns are built of thin
    * fired-clay brick laid fair-faced with fine joints, warmer and redder than

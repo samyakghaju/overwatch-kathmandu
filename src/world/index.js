@@ -3,7 +3,7 @@ import { Assembler } from './builder.js';
 import { BUILDINGS, STREET, SET_PIECES, GATE } from './layout.js';
 import { buildGround } from './ground.js';
 import { buildBuilding, collapseRoof } from './buildings.js';
-import { buildBoudha, BOUDHA_SPAWNS } from './boudha.js';
+import { buildBoudha, loadBoudhaModel, BOUDHA_SPAWNS } from './boudha.js';
 import { registerProps } from './props.js';
 import {
   registerDressingProps,
@@ -119,7 +119,9 @@ export class WorldSystem {
     const boudha = ctx.config.map === 'boudha';
     if (boudha) {
       // BOUDHANATH: its own ground, stupa, ring of buildings, flags and cover.
-      buildBoudha(A, rng, { yaw: LEVEL_YAW, tx: LEVEL_TX, tz: LEVEL_TZ });
+      // The stupa model is optional: without it the stupa is built procedurally.
+      const model = await loadBoudhaModel();
+      buildBoudha(A, rng, { yaw: LEVEL_YAW, tx: LEVEL_TX, tz: LEVEL_TZ }, model);
     } else for (const spec of BUILDINGS) {
       const info = buildBuilding(A, rng, spec);
       infos.push(info);
