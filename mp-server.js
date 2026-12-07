@@ -1,7 +1,14 @@
 /**
- * Multiplayer server — a Vite plugin, so `npm run dev`, `npm run host` and
- * `npm run online` serve the game and the match from one port (WebSocket /mp,
- * match info at GET /mp/info).
+ * Multiplayer server. Runs two ways:
+ *   - as a Vite plugin, so `npm run dev`, `npm run host` and `npm run online`
+ *     serve the game and the match from one port;
+ *   - standalone (`node server.js`), e.g. on Render, for a game deployed to a
+ *     static host such as Vercel (the client finds it through VITE_MP_URL).
+ * WebSocket /mp?room=CODE, match info at GET /mp/info?room=CODE.
+ *
+ * ROOMS: every room code is its own independent match (own players, mode,
+ * map, clock). No code = the PUBLIC room. Private rooms are created on first
+ * join and removed once empty.
  *
  * The server owns the MATCH (mode, map, clock, score limit, teams, scores,
  * Kill Confirmed tags, rotation) and relays everything else. Every client owns
@@ -12,7 +19,16 @@
  *   modes   ffa  Free for All       first to 20 kills, 8 min
  *           tdm  Team Deathmatch    first team to 40,  10 min
  *           kc   Kill Confirmed     first team to 30 confirms, 10 min
- *   rotation ffa -> tdm -> kc -> ...  (OW_MODE=tdm pins one)
+ *           dom  Domination         hold flags A/B/C, +1 per flag every 5 s, first to 100
+ *           hp   Hardpoint          one zone that moves every 60 s, +1/s while held, first to 150
+ *           inf  Infected           one player starts infected, the dead join them;
+ *                                   survivors win if anyone is left at 5 min
+ *           gun  Gun Game           rifle -> smg -> pistol, 4 kills each, first to 12
+ *   rotation ffa -> tdm -> dom -> kc -> hp -> gun -> inf -> ...  (OW_MODE=tdm pins one)
+ *
+ * Zones (dom / hp) are placed by the clients from the map's spawn points; each
+ * client reports which zone index it stands in (`z` in its state), and the
+ * server counts who holds what.
  */
 import { WebSocketServer } from 'ws';
 
@@ -25,13 +41,36 @@ export const MODES = {
   ffa: { label: 'Free for All', short: 'FFA', limit: 20, time: 8 * 60, teams: false },
   tdm: { label: 'Team Deathmatch', short: 'TDM', limit: 40, time: 10 * 60, teams: true },
   kc: { label: 'Kill Confirmed', short: 'KC', limit: 30, time: 10 * 60, teams: true },
+  dom: { label: 'Domination', short: 'DOM', limit: 100, time: 10 * 60, teams: true, zones: true },
+  hp: { label: 'Hardpoint', short: 'HP', limit: 150, time: 10 * 60, teams: true, zones: true },
+  inf: { label: 'Infected', short: 'INF', limit: 0, time: 5 * 60, teams: true },
+  gun: { label: 'Gun Game', short: 'GUN', limit: 12, time: 8 * 60, teams: false },
 };
-const ROTATION = ['ffa', 'tdm', 'kc'];
+const ROTATION = ['ffa', 'tdm', 'dom', 'kc', 'hp', 'gun', 'inf'];
+const ZONES = 3; // A, B, C on every map
+const CAP_TIME = 8; // seconds for one player to take a flag (more players = faster, up to 3x)
+const DOM_TICK = 5; // seconds between Domination score ticks
+const HP_MOVE = 60; // seconds before the hardpoint moves
 const MAPS = ['kathmandu', 'boudha'];
 
-export function multiplayerPlugin() {
-  const attach = (httpServer, middlewares) => {
-    if (!httpServer) return;
+const CRLF = '\r\n\r\n';
+const ROOM_RE = /^[A-Z0-9]{3,8}$/;
+const MAX_ROOMS = 100;
+export const PUBLIC_ROOM = 'PUBLIC';
+
+/** Room code from a request URL ('/mp?room=abcd' -> 'ABCD'; missing/invalid -> PUBLIC). */
+export function roomFromUrl(url) {
+  let c = '';
+  try {
+    c = (new URL(url ?? '/', 'http://x').searchParams.get('room') ?? '').trim().toUpperCase();
+  } catch {}
+  return ROOM_RE.test(c) ? c : PUBLIC_ROOM;
+}
+
+/** One independent match: its own players, mode, map, clock and scores. */
+function createRoom(code) {
+  const tagLog = code === PUBLIC_ROOM ? '[mp]' : `[mp ${code}]`;
+  {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 4096 });
     const players = new Map(); // id -> player
     let nextId = 1;
@@ -45,6 +84,9 @@ export function multiplayerPlugin() {
       tags: new Map(),
       nextTag: 1,
       winner: null,
+      zones: [], // dom: { o: owner team, c: capturing team, p: progress 0..1 }
+      startedAt: 0,
+      domT: 0,
     };
 
     const send = (ws, msg) => {
@@ -68,7 +110,18 @@ export function multiplayerPlugin() {
       teams: room.teams,
       next: room.state === 'ended' ? Math.max(0, Math.round((room.nextAt - Date.now()) / 1000)) : 0,
       winner: room.winner,
+      ...objInfo(),
     });
+    const hpZone = () => Math.floor((Date.now() - room.startedAt) / (HP_MOVE * 1000)) % ZONES;
+    const objInfo = () => {
+      if (room.mode === 'dom') return { zones: room.zones.map((z) => ({ o: z.o, c: z.c, p: +z.p.toFixed(2) })) };
+      if (room.mode === 'hp') {
+        const hz = room.zones[0] ?? { o: 'none' };
+        const left = HP_MOVE - (((Date.now() - room.startedAt) / 1000) % HP_MOVE);
+        return { hp: hpZone(), hpo: hz.o, hpLeft: Math.round(left) };
+      }
+      return {};
+    };
     const pushScores = () => broadcast({ t: 'score', list: scoreboard(), match: matchInfo() });
     const cleanName = (n) =>
       String(n ?? '').replace(/[^\p{L}\p{N} _.-]/gu, '').trim().slice(0, 16) || `Player${nextId}`;
@@ -90,14 +143,22 @@ export function multiplayerPlugin() {
       room.teams = { red: 0, blue: 0 };
       room.tags.clear();
       room.winner = null;
+      room.startedAt = Date.now();
+      room.domT = 0;
+      room.zones = [];
+      if (room.mode === 'dom') for (let i = 0; i < ZONES; i++) room.zones.push({ o: 'none', c: 'none', p: 0 });
+      if (room.mode === 'hp') room.zones.push({ o: 'none' });
       // reset stats and rebalance teams
       for (const p of players.values()) {
         p.kills = p.deaths = p.hs = p.streak = p.best = p.confirms = 0;
         p.team = 'none';
       }
-      for (const p of players.values()) p.team = pickTeam();
+      if (room.mode === 'inf') {
+        for (const p of players.values()) p.team = 'red';
+        infectRandom();
+      } else for (const p of players.values()) p.team = pickTeam();
       broadcast({ t: 'match', match: matchInfo(), list: scoreboard(), start: true });
-      console.log(`[mp] match: ${MODES[room.mode].label} on ${room.map}`);
+      console.log(`${tagLog} match: ${MODES[room.mode].label} on ${room.map}`);
     };
 
     const endMatch = () => {
@@ -105,7 +166,10 @@ export function multiplayerPlugin() {
       room.state = 'ended';
       room.nextAt = Date.now() + END_PAUSE * 1000;
       const list = scoreboard();
-      if (MODES[room.mode].teams) {
+      if (room.mode === 'inf') {
+        const alive = [...players.values()].some((p) => p.team === 'red');
+        room.winner = { team: alive ? 'red' : 'blue' };
+      } else if (MODES[room.mode].teams) {
         const { red, blue } = room.teams;
         room.winner = red === blue ? { draw: true } : { team: red > blue ? 'red' : 'blue' };
       } else {
@@ -117,7 +181,102 @@ export function multiplayerPlugin() {
       room.tags.clear();
     };
 
+    // ---- Infected -----------------------------------------------------------
+    const infCount = () => {
+      let r = 0, b = 0;
+      for (const p of players.values()) p.team === 'red' ? r++ : p.team === 'blue' && b++;
+      room.teams = { red: r, blue: b };
+      return room.teams;
+    };
+    const infectRandom = () => {
+      const pool = [...players].filter(([, p]) => p.team === 'red');
+      if (players.size < 2 || !pool.length) return infCount();
+      const [id, p] = pool[Math.floor(Math.random() * pool.length)];
+      p.team = 'blue';
+      broadcast({ t: 'infected', id, name: p.name, first: true });
+      return infCount();
+    };
+
+    // ---- zones (Domination / Hardpoint) ------------------------------------
+    // who is standing in zone i, per team (dead players and other zones don't count)
+    const zoneCount = (i) => {
+      const n = { red: 0, blue: 0 };
+      for (const p of players.values()) {
+        const s = p.last;
+        if (s && !s.d && s.z === i && (p.team === 'red' || p.team === 'blue')) n[p.team]++;
+      }
+      return n;
+    };
+    const holders = (n) => (n.red && !n.blue ? 'red' : n.blue && !n.red ? 'blue' : n.red && n.blue ? 'contested' : 'none');
+    const creditZone = (i, team, amount) => {
+      for (const p of players.values()) if (p.team === team && p.last && !p.last.d && p.last.z === i) p.confirms += amount;
+    };
+    let zoneAcc = 0;
+    const zoneTick = (dt) => {
+      if (room.state !== 'playing') return;
+      if (room.mode === 'dom') {
+        let changed = false;
+        room.zones.forEach((z, i) => {
+          const n = zoneCount(i);
+          const h = holders(n);
+          if (h !== 'red' && h !== 'blue') return; // empty or contested: frozen
+          if (z.o === h) {
+            if (z.p > 0) { z.p = Math.max(0, z.p - dt / CAP_TIME); changed = true; } // owner pushes rival progress back
+            return;
+          }
+          const rate = Math.min(3, n[h]) / CAP_TIME;
+          if (z.c !== h && z.p > 0) z.p = Math.max(0, z.p - rate * dt); // undo the other team's progress first
+          else {
+            z.c = h;
+            z.p = Math.min(1, z.p + rate * dt);
+          }
+          changed = true;
+          if (z.p >= 1) {
+            z.o = h;
+            z.c = 'none';
+            z.p = 0;
+            creditZone(i, h, 1);
+            broadcast({ t: 'cap', z: i, team: h });
+            pushScores();
+          }
+        });
+        room.domT += dt;
+        if (room.domT >= DOM_TICK) {
+          room.domT -= DOM_TICK;
+          for (const z of room.zones) if (z.o === 'red' || z.o === 'blue') room.teams[z.o]++;
+          pushScores();
+          checkLimit();
+        } else if (changed) broadcast({ t: 'obj', match: matchInfo() });
+      } else if (room.mode === 'hp') {
+        const i = hpZone();
+        const h = holders(zoneCount(i));
+        const z = room.zones[0];
+        if (z.i !== i) {
+          z.i = i;
+          broadcast({ t: 'hpmove', z: i });
+        }
+        if (z.o !== h) z.o = h;
+        zoneAcc += dt;
+        if (zoneAcc >= 1) {
+          zoneAcc -= 1;
+          if (h === 'red' || h === 'blue') {
+            room.teams[h]++;
+            creditZone(i, h, 1);
+            pushScores();
+            checkLimit();
+            return;
+          }
+        }
+        broadcast({ t: 'obj', match: matchInfo() });
+      }
+    };
+
     const checkLimit = () => {
+      if (room.mode === 'inf') {
+        const { red, blue } = infCount();
+        if (players.size >= 2 && blue && !red) endMatch();
+        return;
+      }
       const lim = MODES[room.mode].limit;
       if (MODES[room.mode].teams) {
         if (room.teams.red >= lim || room.teams.blue >= lim) endMatch();
@@ -127,8 +286,17 @@ export function multiplayerPlugin() {
     };
 
     // clock, rotation, tag expiry, pings
+    let lastTick = Date.now();
     const tick = setInterval(() => {
       const now = Date.now();
+      const dt = Math.min(2, (now - lastTick) / 1000);
+      lastTick = now;
+      if (room.state === 'playing' && MODES[room.mode].zones) zoneTick(dt);
+      // Infected needs someone infected (a second player may only just have arrived)
+      if (room.state === 'playing' && room.mode === 'inf' && players.size >= 2 && !infCount().blue) {
+        infectRandom();
+        pushScores();
+      }
       if (room.state === 'playing' && now >= room.endsAt) endMatch();
       else if (room.state === 'ended' && now >= room.nextAt && players.size) startMatch(true);
       for (const [id, tag] of room.tags) {
@@ -139,22 +307,6 @@ export function multiplayerPlugin() {
       }
     }, 500);
     const pinger = setInterval(() => broadcast({ t: 'ping', ts: Date.now() }), 2000);
-    httpServer.on('close', () => {
-      clearInterval(tick);
-      clearInterval(pinger);
-    });
-
-    // GET /mp/info: lets the menu show what is running and boot the right map
-    middlewares?.use?.('/mp/info', (req, res) => {
-      res.setHeader('Content-Type', 'application/json');
-      res.setHeader('Cache-Control', 'no-store');
-      res.end(JSON.stringify({ players: players.size, max: MAX_PLAYERS, ...matchInfo(), modes: MODES }));
-    });
-
-    httpServer.on('upgrade', (req, socket, head) => {
-      if (!req.url?.startsWith('/mp')) return; // leave Vite's HMR socket alone
-      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
-    });
 
     wss.on('connection', (ws) => {
       if (players.size >= MAX_PLAYERS) {
@@ -188,7 +340,10 @@ export function multiplayerPlugin() {
           };
           players.set(id, p);
           if (room.state === 'waiting') startMatch(false);
-          else p.team = pickTeam();
+          else if (room.mode === 'inf') {
+            p.team = infCount().blue ? 'blue' : 'red';
+            infCount();
+          } else p.team = pickTeam();
           send(ws, {
             t: 'welcome',
             id,
@@ -202,7 +357,7 @@ export function multiplayerPlugin() {
           });
           broadcast({ t: 'join', id, name: p.name, team: p.team }, id);
           pushScores();
-          console.log(`[mp] ${p.name} joined (${players.size} online)`);
+          console.log(`${tagLog} ${p.name} joined (${players.size} online)`);
           return;
         }
         const me = players.get(id);
@@ -210,7 +365,8 @@ export function multiplayerPlugin() {
 
         switch (m.t) {
           case 's': {
-            const s = { p: m.p, y: +m.y || 0, pi: +m.pi || 0, c: !!m.c, v: +m.v || 0, f: m.f | 0, d: !!m.d, pr: !!m.pr };
+            const z = Number.isInteger(m.z) && m.z >= 0 && m.z < ZONES ? m.z : -1;
+            const s = { p: m.p, y: +m.y || 0, pi: +m.pi || 0, c: !!m.c, v: +m.v || 0, f: m.f | 0, d: !!m.d, pr: !!m.pr, z };
             if (!Array.isArray(s.p) || s.p.length !== 3 || s.p.some((x) => !Number.isFinite(x))) return;
             me.last = s;
             broadcast({ t: 's', id, ...s }, id);
@@ -243,6 +399,13 @@ export function multiplayerPlugin() {
               killer.best = Math.max(killer.best, killer.streak);
               if (m.hs) killer.hs++;
               if (room.mode === 'tdm') room.teams[killer.team] = (room.teams[killer.team] ?? 0) + 1;
+            }
+            // Infected: a survivor who dies (to anything) joins the infected
+            if (room.mode === 'inf' && me.team === 'red' && players.size >= 2) {
+              me.team = 'blue';
+              broadcast({ t: 'infected', id, name: me.name });
+              if (valid && killer.team === 'blue') killer.confirms++;
+              infCount();
             }
             broadcast({
               t: 'kill', killer: valid ? m.by | 0 : 0, victim: id,
@@ -283,22 +446,133 @@ export function multiplayerPlugin() {
         if (!p) return;
         broadcast({ t: 'leave', id });
         if (!players.size) {
+          room.emptySince = Date.now();
           room.state = 'waiting';
           room.map = null;
           room.tags.clear();
-        } else pushScores();
-        console.log(`[mp] ${p.name} left (${players.size} online)`);
+        } else {
+          if (room.mode === 'inf' && room.state === 'playing') checkLimit();
+          pushScores();
+        }
+        console.log(`${tagLog} ${p.name} left (${players.size} online)`);
       });
     });
-  };
 
+    room.emptySince = Date.now();
+    return {
+      code,
+      wss,
+      get size() {
+        return players.size;
+      },
+      get emptySince() {
+        return players.size ? 0 : room.emptySince;
+      },
+      info: () => ({ room: code, players: players.size, max: MAX_PLAYERS, ...matchInfo(), modes: MODES }),
+      close() {
+        clearInterval(tick);
+        clearInterval(pinger);
+        for (const p of players.values()) p.ws.close();
+        wss.close();
+      },
+    };
+  }
+}
+
+/**
+ * Attach the multiplayer endpoints to an http server.
+ *   opts.origins  allowed browser origins for the WebSocket (array; empty = any)
+ * Returns { info(req, res) } — the GET /mp/info handler, for servers without
+ * connect-style middleware.
+ */
+export function attachMultiplayer(httpServer, middlewares, opts = {}) {
+  if (!httpServer) return null;
+  const rooms = new Map(); // code -> room
+  const origins = (opts.origins ?? []).filter(Boolean);
+  const originOk = (o) => !origins.length || !o || origins.some((a) => (a.startsWith('.') ? o.endsWith(a) : o === a));
+
+  const getRoom = (code, create) => {
+    let r = rooms.get(code);
+    if (!r && create && rooms.size < MAX_ROOMS) {
+      r = createRoom(code);
+      rooms.set(code, r);
+    }
+    return r;
+  };
+  getRoom(PUBLIC_ROOM, true);
+
+  // private rooms disappear a minute after the last player leaves
+  const gc = setInterval(() => {
+    const now = Date.now();
+    for (const [code, r] of rooms) {
+      if (code !== PUBLIC_ROOM && !r.size && now - r.emptySince > 60_000) {
+        r.close();
+        rooms.delete(code);
+      }
+    }
+  }, 30_000);
+  httpServer.on('close', () => {
+    clearInterval(gc);
+    for (const r of rooms.values()) r.close();
+    rooms.clear();
+  });
+
+  // GET /mp/info?room=CODE: lets the menu show what is running and boot the right map
+  const info = (req, res) => {
+    const code = roomFromUrl(req.originalUrl ?? req.url);
+    const r = rooms.get(code);
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end(JSON.stringify(r ? r.info() : { room: code, players: 0, max: MAX_PLAYERS, state: 'waiting', modes: MODES }));
+  };
+  middlewares?.use?.('/mp/info', info);
+
+  // GET /mp/rooms: every room with someone in it (plus the public one), so the
+  // menu can list them and anyone can join without an invite link
+  const list = (req, res) => {
+    const out = [];
+    for (const [code, r] of rooms) {
+      if (code !== PUBLIC_ROOM && !r.size) continue;
+      const i = r.info();
+      out.push({ room: code, players: i.players, max: i.max, mode: i.mode, map: i.map, state: i.state, left: i.left });
+    }
+    out.sort((a, b) => (a.room === PUBLIC_ROOM ? -1 : b.room === PUBLIC_ROOM ? 1 : b.players - a.players));
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end(JSON.stringify({ rooms: out }));
+  };
+  middlewares?.use?.('/mp/rooms', list);
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    if (!req.url?.startsWith('/mp')) return; // leave Vite's HMR socket alone
+    if (!originOk(req.headers.origin)) {
+      socket.write('HTTP/1.1 403 Forbidden' + CRLF);
+      socket.destroy();
+      return;
+    }
+    const r = getRoom(roomFromUrl(req.url), true);
+    if (!r) {
+      socket.write('HTTP/1.1 503 Service Unavailable' + CRLF);
+      socket.destroy();
+      return;
+    }
+    r.wss.handleUpgrade(req, socket, head, (ws) => r.wss.emit('connection', ws, req));
+  });
+
+  return { info, list, rooms };
+}
+
+/** Vite plugin: the same server inside `npm run dev` / `host` / `online`. */
+export function multiplayerPlugin() {
   return {
     name: 'overwatch-multiplayer',
     configureServer(server) {
-      attach(server.httpServer, server.middlewares);
+      attachMultiplayer(server.httpServer, server.middlewares);
     },
     configurePreviewServer(server) {
-      attach(server.httpServer, server.middlewares);
+      attachMultiplayer(server.httpServer, server.middlewares);
     },
   };
 }

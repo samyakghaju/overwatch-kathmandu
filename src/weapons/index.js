@@ -312,10 +312,28 @@ export class WeaponSystem {
   /* ====================================================================== */
 
   setWeapon(id) {
+    // multiplayer modes (Gun Game, Infected) can pin the player to one weapon
+    if (this.lockedTo && id !== this.lockedTo) return false;
     if (!this.states.has(id) || id === this.activeId || this._switchTo) return false;
     this._switchTo = id;
     this._switchTimer = this.viewmodel.play('holster');
     return true;
+  }
+
+  /** Pin the player to one weapon (null releases). Switches to it and tops up its ammo. */
+  lockWeapon(id) {
+    if (id && !this.states.has(id)) return;
+    if ((id ?? null) === (this.lockedTo ?? null)) return;
+    this.lockedTo = id ?? null;
+    if (!id) return;
+    const s = this.states.get(id);
+    s.mag = s.def.magSize;
+    s.chambered = true;
+    s.reserve = s.def.reserve;
+    if (this.activeId !== id && !this._switchTo) {
+      this._switchTo = id;
+      this._switchTimer = this.viewmodel.play('holster');
+    }
   }
 
   nextWeapon() {

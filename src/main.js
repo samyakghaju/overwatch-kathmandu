@@ -13,6 +13,7 @@ import { AiSystem } from './ai/index.js';
 import { UiSystem } from './ui/index.js';
 import { AudioSystem } from './audio/index.js';
 import { MultiplayerSystem } from './net/multiplayer.js';
+import { cleanRoom } from './net/endpoint.js';
 import { MatchSystem } from './game/match.js';
 import { TouchControls, isTouchDevice } from './ui/touch.js';
 import { SoundscapeSystem } from './audio/soundscape.js';
@@ -97,6 +98,8 @@ const playerName = launcher?.playerName ?? params.get('name') ?? 'Player';
 // Map: the menu's choice, or ?map= (multiplayer reloads into the server's map).
 const map = params.get('map') ?? launcher?.map ?? 'kathmandu';
 const mpMode = launcher?.mpMode ?? params.get('mode') ?? 'ffa';
+// Multiplayer room code ('' = the public match); invite links carry ?room=CODE.
+const mpRoom = cleanRoom(launcher?.mpRoom ?? params.get('room'));
 
 // Player settings (menu SETTINGS / pause menu), applied before boot.
 const settings = loadSettings();
@@ -111,6 +114,7 @@ const config = createConfig({
   playerName,
   map,
   mpMode,
+  mpRoom,
   ...(capture ? {} : { sensitivity: 0.0022 * settings.sensitivity, fov: settings.fov }),
 });
 

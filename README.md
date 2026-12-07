@@ -124,3 +124,10 @@ specular-dominated, with the diffuse term measured at L=26 against a shipped L=6
 Prior rounds had been crushing albedos to fight bright-part complaints, which killed
 diffuse and made it worse. The fix was the opposite of what was asked for.
 "# overwatch-kathmandu" 
+
+## Credits
+
+- Boudhanath stupa (`public/models/boudhanath.glb`): "Boudhanath Temple Nepal" by
+  Shadow (https://sketchfab.com/winnerarun5), licensed CC-BY-4.0 —
+  https://sketchfab.com/3d-models/boudhanath-temple-nepal-39d450564b0f43998af8a28b845a2d34.
+  Repainted with the game's materials and combined with procedural terraces, wall and detail.

@@ -112,6 +112,8 @@ export class Animator {
     this.turnT = -1;
     this.turnDir = 1;
     this.footIk = true;
+    this._legYaw = 0; // smoothed strafe twist, radians
+    this._strideDir = 1; // +1 forward stride, -1 backpedal
 
     /* ---- indices we touch often ---- */
     this.iHips = rig.index('Hips');
@@ -180,6 +182,7 @@ export class Animator {
     if (s.aimWeight !== undefined) st.aimWeight = s.aimWeight;
     if (s.suppress !== undefined) st.suppress = s.suppress;
     if (s.hurt !== undefined) st.hurt = s.hurt;
+    if (s.moveYaw !== undefined) st.moveYaw = s.moveYaw;
   }
 
   /* ---------------- one-shot triggers ---------------- */
@@ -235,7 +238,28 @@ export class Animator {
         : clip === 'walk' ? Math.max(0.55, st.speed / 1.42)
           : clip === 'crouchWalk' ? Math.max(0.4, st.speed / 0.95)
             : 0.19; // idle breathing rate
-    this.phase = (this.phase + dt * strideHz) % 1;
+
+    /* --- strafing: which way the legs travel relative to where the chest faces.
+     * Sideways and diagonal moves twist the hips toward the travel direction
+     * (the spine untwists so the chest and gun stay on target); moving more than
+     * ~110 deg off facing plays the stride backwards instead (backpedal). --- */
+    const moving = clip === 'walk' || clip === 'run' || clip === 'crouchWalk';
+    let legYaw = 0;
+    let back = false;
+    if (moving && Number.isFinite(st.moveYaw)) {
+      let a = st.moveYaw;
+      while (a > Math.PI) a -= Math.PI * 2;
+      while (a < -Math.PI) a += Math.PI * 2;
+      if (Math.abs(a) > 1.92) {
+        back = true;
+        a -= Math.sign(a) * Math.PI;
+      }
+      legYaw = Math.max(-1.25, Math.min(1.25, a));
+    }
+    this._legYaw += (legYaw - this._legYaw) * Math.min(1, dt * 9);
+    // a backpedal ramps the stride direction instead of flipping it in one frame
+    this._strideDir += ((back ? -1 : 1) - this._strideDir) * Math.min(1, dt * 8);
+    this.phase = (this.phase + dt * strideHz * this._strideDir + 1) % 1;
     if (this.blend < 1) this.blend = Math.min(1, this.blend + dt / 0.18);
 
     /* --- layer 1: locomotion, crossfaded --- */
@@ -250,6 +274,16 @@ export class Animator {
     } else {
       P.w = 1;
       fn(P, this.phase);
+    }
+
+    /* --- strafe twist (measured on the rig: Hips +y turns the body toward +yaw,
+     * and Spine/Spine1 sharing -y in halves restores the chest exactly) --- */
+    P.w = 1;
+    if (Math.abs(this._legYaw) > 0.005 && !this.vaulting) {
+      const deg = this._legYaw / DEG;
+      P.d('Hips', 0, deg, 0);
+      P.d('Spine', 0, -deg * 0.5, 0);
+      P.d('Spine1', 0, -deg * 0.5, 0);
     }
 
     /* --- layer 2: additives --- */

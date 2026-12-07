@@ -1,0 +1,16 @@
+# Render Blueprint: the multiplayer server (server.js) on Render's free plan.
+# Render dashboard -> New -> Blueprint -> pick this repo. See MULTIPLAYER.md.
+services:
+  - type: web
+    name: claude-of-duty-mp
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # optional: only let your own site connect, e.g. https://my-game.vercel.app
+      - key: ALLOWED_ORIGINS
+        sync: false

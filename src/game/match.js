@@ -1,6 +1,7 @@
 import {
   loadProfile, saveProfile, addXp, xpForLevel, SKINS, skinById,
 } from './profile.js';
+import { MODE_LABEL } from '../net/multiplayer.js';
 
 /**
  * MATCH — rounds, results, scoreboard and progression.
@@ -98,6 +99,7 @@ export class MatchSystem {
     const on = (t, fn) => ctx.events.on(t, fn);
     on('score:kill', (e) => this._onKill(e));
     on('score:confirm', (e) => this._award(e.kind === 'confirm' ? 'Kill confirmed' : 'Kill denied', e.kind === 'confirm' ? XP.confirm : XP.deny));
+    on('score:objective', (e) => this.state === 'playing' && this._award(e.label, e.xp));
     on('player:death', () => {
       this.stats.d++;
       this.stats.st = 0;
@@ -234,7 +236,10 @@ export class MatchSystem {
     const w = match.winner ?? {};
     let result = 'draw';
     let title = 'Draw';
-    if (w.team) {
+    if (w.team && match.mode === 'inf') {
+      result = w.team === myTeam ? 'win' : 'lose';
+      title = w.team === 'red' ? 'Survivors win' : 'Everyone was infected';
+    } else if (w.team) {
       result = w.team === myTeam ? 'win' : 'lose';
       title = `${w.team === 'red' ? 'Red' : 'Blue'} team wins`;
     } else if (w.id) {
@@ -246,7 +251,7 @@ export class MatchSystem {
     this.profile.matches++;
     if (result === 'win') this.profile.wins++;
     saveProfile(this.profile);
-    const modeLabel = { ffa: 'Free for All', tdm: 'Team Deathmatch', kc: 'Kill Confirmed' }[match.mode] ?? '';
+    const modeLabel = MODE_LABEL[match.mode] ?? '';
     this._showEnd({ result, title, sub: `${modeLabel} · ${match.map === 'boudha' ? 'Boudhanath' : 'Kathmandu'}`, next: match.next, list });
   }
 
@@ -339,7 +344,7 @@ export class MatchSystem {
     if (this.mp && this.net) {
       list = this.net.scores ?? [];
       const m = this.net.match;
-      title = { ffa: 'Free for All', tdm: 'Team Deathmatch', kc: 'Kill Confirmed' }[m?.mode] ?? 'Multiplayer';
+      title = MODE_LABEL[m?.mode] ?? 'Multiplayer';
     } else {
       list = [{ id: 'me', name: 'You', team: 'none', k: this.stats.k, d: this.stats.d, hs: this.stats.hs, st: this.stats.st, best: this.stats.best, ping: 0, lvl: this.profile.level }];
     }
@@ -350,8 +355,11 @@ export class MatchSystem {
   _tableHtml(list) {
     const myId = this.mp ? this.net?.myId : 'me';
     const teams = list.some((r) => r.team === 'red' || r.team === 'blue');
-    const kc = this.net?.match?.mode === 'kc';
-    const head = `<tr><th>PLAYER</th><th>K</th><th>D</th><th>K/D</th><th>HS</th><th>STREAK</th>${kc ? '<th>CONF</th>' : ''}${this.mp ? '<th>PING</th>' : ''}</tr>`;
+    const mode = this.net?.match?.mode;
+    // the extra column: KC confirms, DOM captures, HP seconds held, INF infections
+    const extra = { kc: 'CONF', dom: 'CAPS', hp: 'TIME', inf: 'INFECTS' }[mode];
+    const kc = !!extra;
+    const head = `<tr><th>PLAYER</th><th>K</th><th>D</th><th>K/D</th><th>HS</th><th>STREAK</th>${kc ? `<th>${extra}</th>` : ''}${this.mp ? '<th>PING</th>' : ''}</tr>`;
     const row = (r) => `<tr class="${r.id === myId ? 'me ' : ''}${r.team ?? ''}"><td><span class="lvl">${r.lvl ?? 1}</span>${esc(r.name)}</td>
       <td>${r.k}</td><td>${r.d}</td><td>${(r.k / Math.max(1, r.d)).toFixed(2)}</td><td>${r.hs ?? 0}</td><td>${r.best ?? 0}</td>
       ${kc ? `<td>${r.cf ?? 0}</td>` : ''}${this.mp ? `<td>${r.ping ?? 0}</td>` : ''}</tr>`;
@@ -362,7 +370,8 @@ export class MatchSystem {
     const section = (team, label) =>
       `<tr><td colspan="${cols}" class="team ${team}">${label} · ${t[team] ?? 0}</td></tr>` +
       sorted.filter((r) => r.team === team).map(row).join('');
-    return `<table>${head}${section('red', 'RED TEAM')}${section('blue', 'BLUE TEAM')}</table>`;
+    const [rl, bl] = mode === 'inf' ? ['SURVIVORS', 'INFECTED'] : ['RED TEAM', 'BLUE TEAM'];
+    return `<table>${head}${section('red', rl)}${section('blue', bl)}</table>`;
   }
 
   dispose() {

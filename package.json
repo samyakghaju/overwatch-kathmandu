@@ -7,19 +7,24 @@
     "preview": "vite preview --port 4173",
     "shot": "node tools/capture.mjs",
     "host": "node scripts/host.mjs",
-    "online": "node scripts/online.mjs"
+    "online": "node scripts/online.mjs",
+    "server": "node server.js",
+    "start": "node server.js"
   },
   "author": "",
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "three": "^0.180.0"
+    "three": "^0.180.0",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "playwright": "^1.61.1",
     "pngjs": "^7.0.0",
-    "vite": "^7.3.6",
-    "ws": "^8.23.1"
+    "vite": "^7.3.6"
   },
-  "private": true
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
 }

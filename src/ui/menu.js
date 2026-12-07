@@ -86,7 +86,16 @@ export class PauseMenu {
       this.fov.set(80);
       this.ctx.config.invertY = false;
     });
-    el('div', 'hint', inner, 'ESC RESUME · WASD MOVE · SHIFT SPRINT · R RELOAD · F USE');
+    const exit = el('button', 'ow-btn', btns, 'Exit to main menu');
+    exit.type = 'button';
+    exit.addEventListener('click', () => {
+      // back to the menu: drop the params that skip it or auto-join; keep
+      // ?room= so a multiplayer player lands back on their room
+      const u = new URL(location.href);
+      for (const k of ['q', 'mp', 'map', 'name', 'mode', 'capture']) u.searchParams.delete(k);
+      location.href = u.toString();
+    });
+    el('div', 'hint', inner, 'ESC RESUME · WASD MOVE · SHIFT SPRINT · R RELOAD · F USE · RIGHT SHIFT FREE MOUSE');
 
     this.open = false;
     this.shown = 0;

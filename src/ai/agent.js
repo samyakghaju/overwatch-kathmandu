@@ -32,6 +32,8 @@ const STATE = {
   SUPPRESSED: 'suppressed',
   FLANK: 'flank',
   RETREAT: 'retreat',
+  /** rush the player while they are reloading */
+  PUSH: 'push',
   DEAD: 'dead',
 };
 
@@ -214,7 +216,11 @@ export class Agent {
     this.peeking = false;
     this.peekTimer = this.rng.range(0.5, 2.5);
     this.grenadeCooldown = this.rng.range(9, 22);
-    this.hasGrenade = true;
+    this.grenades = 2;
+    /** open-ground strafing when there is no cover to fight from */
+    this.strafeTimer = 0;
+    this.strafeCrouch = false;
+    this.pushCooldown = this.rng.range(4, 10);
 
     /* ---------------- navigation ---------------- */
     this.path = [];
@@ -274,6 +280,8 @@ export class Agent {
     this.peekTimer -= dt;
     this.repathTimer -= dt;
     this.vaultCooldown -= dt;
+    this.strafeTimer -= dt;
+    this.pushCooldown -= dt;
     if (this.lastKnownAge < 1e6) this.lastKnownAge += dt;
 
     // a path the frame budget deferred: ask again before anything else does
@@ -415,10 +423,35 @@ export class Agent {
         if (this.suppression < 0.45) this._setState(STATE.COMBAT);
         break;
 
+      case STATE.PUSH: {
+        // sprint at the player while their gun is empty; shoot on sight, on the move
+        this.crouch = false;
+        const d = this.position.distanceTo(this.lastKnown);
+        const seen = this.targetVisible && this.hasTarget;
+        this.desiredSpeed = seen && d < 14 ? 2.6 : 4.2;
+        this.aimWeight = seen ? 1 : 0.5;
+        this.wantFire = seen && d < this.weaponRange;
+        if (this.repathTimer <= 0) {
+          this.repathTimer = 0.8;
+          // no route to the player (they are somewhere unwalkable): give up now
+          if (!this._goTo(this.lastKnown) && !this.pathPending) {
+            this._enterCombat();
+            break;
+          }
+        }
+        if (this.stateTime > 4.5 || d < 4 || this.suppression > 1.1 || this.health < 30 || !this.hasTarget) {
+          this._enterCombat();
+        }
+        break;
+      }
+
       case STATE.FLANK: {
         this.crouch = false;
-        this.desiredSpeed = 4.4;
-        this.wantFire = false;
+        // run-and-gun: a flanker that catches the player in the open takes the shot
+        const seen = this.targetVisible && this.hasTarget && this.position.distanceTo(this.lastKnown) < 22;
+        this.desiredSpeed = seen ? 2.8 : 4.4;
+        this.wantFire = seen;
+        this.aimWeight = seen ? 1 : 0.35;
         if (!this.hasMoveTarget || this.position.distanceTo(this.moveTarget) < 1.2 || this.stateTime > 7) {
           this._setState(STATE.COMBAT);
           this.cover = null;
@@ -458,6 +491,27 @@ export class Agent {
     }
     const sq = this.squad;
     const dist = this.position.distanceTo(target);
+
+    // the player is reloading close by: punish it (one pusher per squad at a time)
+    if (
+      this.hasTarget &&
+      this.pushCooldown <= 0 &&
+      this.health > 50 &&
+      dist < 26 &&
+      this.lastKnownAge < 1.5 &&
+      this.ai.playerReloading?.() &&
+      !(sq?.members ?? []).some((m) => m !== this && m.alive && m.state === STATE.PUSH)
+    ) {
+      this.pushCooldown = this.rng.range(8, 16);
+      // a path the frame's A* budget deferred still counts: update() retries it
+      if (this.rng.float() < 0.7 && (this._goTo(target) || this.pathPending)) {
+        this.cover = null;
+        this.ai.cover?.release(this.id);
+        this.repathTimer = 0.8;
+        this._setState(STATE.PUSH);
+        return;
+      }
+    }
 
     // wounded and outgunned: fall back
     if (this.health < 34 && this.stateTime > 1.5 && this.rng.float() < dt * 0.5) {
@@ -518,6 +572,29 @@ export class Agent {
       this.crouch = false;
       this.wantFire = false;
       this.aimWeight = 0.35;
+    } else if (!this.cover && this.hasTarget) {
+      // NO COVER: don't stand still in the open. Strafe side to side while
+      // shooting, closing to mid range or backing off when too close, and
+      // sometimes drop to a crouch between strafes.
+      if (this.strafeTimer <= 0 || (!this.hasMoveTarget && !this.pathPending && this.strafeTimer < 0.6)) {
+        this.strafeTimer = this.rng.range(0.9, 2.1);
+        const side = this.rng.float() < 0.5 ? 1 : -1;
+        const fwd = this._v.copy(target).sub(this.position).setY(0).normalize();
+        const along = dist > 24 ? 2.2 : dist < 7 ? -2.0 : this.rng.range(-0.6, 0.8);
+        const dest = this._v2
+          .set(-fwd.z * side, 0, fwd.x * side)
+          .multiplyScalar(this.rng.range(2.2, 4.2))
+          .addScaledVector(fwd, along)
+          .add(this.position);
+        this.strafeCrouch = this.rng.float() < 0.25;
+        this._goTo(dest);
+      }
+      const moving = this.hasMoveTarget;
+      this.desiredSpeed = 2.1;
+      this.crouch = !moving && this.strafeCrouch;
+      this.peeking = true;
+      this.aimWeight = 1;
+      this.wantFire = this.targetVisible && dist < this.weaponRange;
     } else {
       this.desiredSpeed = 0;
       this.hasMoveTarget = false;
@@ -564,13 +641,15 @@ export class Agent {
       }
     }
 
-    // grenade when the player is pinned and we have line of fire
+    // grenade: at a player we can see, or — better — to flush one who just
+    // ducked behind cover (seen a moment ago, not visible now)
+    const hiding = !this.targetVisible && this.lastKnownAge > 0.8 && this.lastKnownAge < 6;
     if (
-      this.hasGrenade &&
+      this.grenades > 0 &&
       this.grenadeCooldown <= 0 &&
       dist > 8 &&
       dist < 26 &&
-      this.lastKnownAge < 1.5 &&
+      (this.lastKnownAge < 1.5 || hiding) &&
       (!sq || sq.requestGrenade(this))
     ) {
       this._throwGrenade(target);
@@ -658,7 +737,10 @@ export class Agent {
     // facing: look where we are going, or at the threat when engaged
     const engaged =
       this.state === STATE.COMBAT || this.state === STATE.SUPPRESSED || this.hasTarget;
-    if (engaged && this.lastKnownAge < 8) {
+    // a full sprint with the gun down faces where it is running (no moonwalking
+    // to cover); anything slower keeps the chest on the threat and strafes
+    const sprinting = this.speed > 2.6 && !this.wantFire;
+    if (engaged && this.lastKnownAge < 8 && !sprinting) {
       this.targetYaw = Math.atan2(this.lastKnown.x - this.position.x, this.lastKnown.z - this.position.z);
     } else if (this.speed > 0.2) {
       this.targetYaw = Math.atan2(this._steer.x, this._steer.z);
@@ -776,8 +858,8 @@ export class Agent {
     const an = this.animator;
     const origin = an.muzzleWorld;
     const dir = this._muzzleDir.copy(an.muzzleDir);
-    // cone of fire: worse when suppressed, better the longer we have been aiming
-    const spread = this.spread * (1 + this.suppression * 1.5);
+    // cone of fire: worse when suppressed and when shooting on the move
+    const spread = this.spread * (1 + this.suppression * 1.5) * (1 + Math.min(this.speed, 4.5) * 0.22);
     dir.x += this.rng.gauss() * spread;
     dir.y += this.rng.gauss() * spread * 0.8;
     dir.z += this.rng.gauss() * spread;
@@ -788,7 +870,7 @@ export class Agent {
 
   _throwGrenade(target) {
     this.grenadeCooldown = this.rng.range(16, 34);
-    this.hasGrenade = false;
+    this.grenades--;
     const from = this._v.copy(this.animator.muzzleWorld);
     this.ai.throwGrenade(this, from, target);
   }
@@ -961,6 +1043,8 @@ export class Agent {
       lookTarget: this.hasTarget || this.lastKnownAge < 4 ? this.lastKnown : this.aimTarget,
       aimWeight: this.aimWeight,
       suppress: Math.min(1, this.suppression * 0.8),
+      // travel direction relative to facing, for the strafe/backpedal twist
+      moveYaw: moving && this._steer.lengthSq() > 0.01 ? Math.atan2(this._steer.x, this._steer.z) - this.yaw : 0,
     });
 
     // ANIMATION RATE LOD. The pose write, the three IK chains and the two foot
