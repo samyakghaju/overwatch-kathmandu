@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mpSocketUrl, MP_REMOTE } from './endpoint.js';
 
 /**
  * MULTIPLAYER — matches over the game server's WebSocket (mp-server.js).
@@ -15,12 +16,30 @@ import * as THREE from 'three';
  * Teams (TDM / Kill Confirmed): teammates are never hit, get blue name tags,
  * and are excluded when picking a respawn point.
  *
+ * Objective modes:
+ *   Domination / Hardpoint  zones A/B/C are placed from the map's spawn points
+ *                           (same on every client); we report which one we
+ *                           stand in and the server scores it.
+ *   Infected                infected players are pinned to the SMG.
+ *   Gun Game                the weapon is pinned by our kill count.
+ *
  * Inert unless config.mode === 'mp'.
  */
 
 const SEND_HZ = 20;
 const VARIANTS = ['vanguard', 'irregular', 'breacher'];
-const MODE_SHORT = { ffa: 'FFA', tdm: 'TDM', kc: 'KC' };
+export const MODE_SHORT = { ffa: 'FFA', tdm: 'TDM', kc: 'KC', dom: 'DOM', hp: 'HP', inf: 'INF', gun: 'GUN' };
+export const MODE_LABEL = {
+  ffa: 'Free for All', tdm: 'Team Deathmatch', kc: 'Kill Confirmed', dom: 'Domination',
+  hp: 'Hardpoint', inf: 'Infected', gun: 'Gun Game',
+};
+const ZONE_R = 4.5; // capture radius, metres
+const ZONE_LETTERS = ['A', 'B', 'C'];
+// which spawn points become zones A/B/C on each map
+const ZONE_SPAWNS = { kathmandu: [0, 2, 3], boudha: [0, 3, 7] };
+const GUN_LADDER = ['rifle', 'smg', 'pistol'];
+const GUN_STEP = 4; // kills per weapon
+const TEAM_COL = { red: 0xd6453a, blue: 0x4a86e0, none: 0xe9e4dc, contested: 0xffc23a };
 
 export class MultiplayerSystem {
   static id = 'net';
@@ -40,6 +59,9 @@ export class MultiplayerSystem {
     this.lastAttacker = 0;
     this.lastAttackerHs = false;
     this.status = 'offline';
+    this.zones = null; // [{ pos, mesh }] once the world is up (dom / hp)
+    this.myZone = -1;
+    this.gunTier = -1;
     if (!this.enabled) return;
 
     const match = ctx.peek('match');
@@ -74,12 +96,14 @@ export class MultiplayerSystem {
 
   /* ------------------------------------------------------------ network -- */
   _connect() {
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     this.status = 'connecting';
     this._setStatus('CONNECTING…');
+    // a free-plan server sleeps when idle and takes ~30-60 s to wake
+    clearTimeout(this._slowT);
+    if (MP_REMOTE) this._slowT = setTimeout(() => this.status === 'connecting' && this._setStatus('WAKING UP THE SERVER — UP TO A MINUTE'), 4000);
     let ws;
     try {
-      ws = new WebSocket(`${proto}://${location.host}/mp`);
+      ws = new WebSocket(mpSocketUrl(this.ctx.config.mpRoom));
     } catch {
       this._setStatus('CANNOT CONNECT');
       return;
@@ -125,6 +149,8 @@ export class MultiplayerSystem {
           u.searchParams.set('mp', '1');
           u.searchParams.set('map', m.match.map);
           u.searchParams.set('name', this.ctx.config.playerName);
+          if (this.ctx.config.mpRoom) u.searchParams.set('room', this.ctx.config.mpRoom);
+          else u.searchParams.delete('room');
           u.searchParams.set('q', this.ctx.config.quality);
           location.href = u.toString();
           return;
@@ -176,7 +202,8 @@ export class MultiplayerSystem {
         for (const id of [...this.tags.keys()]) this._removeTag(id);
         this.ctx.peek('match')?.mpStart();
         this.ctx.peek('ui')?.deathScreen?.respawn?.();
-        this._toast(`${m.match.mode === 'ffa' ? 'Free for All' : m.match.mode === 'tdm' ? 'Team Deathmatch' : 'Kill Confirmed'} — ${this._teamLabel()}`);
+        this.gunTier = -1;
+        this._toast(`${MODE_LABEL[m.match.mode] ?? 'Multiplayer'} — ${this._teamLabel()}`);
         break;
       case 'end':
         this._onScores(m.list, m.match);
@@ -185,6 +212,25 @@ export class MultiplayerSystem {
       case 'tag':
         this._addTag(m.id, m.p, m.vt);
         break;
+      case 'obj':
+        this._onScores(null, m.match);
+        break;
+      case 'cap': {
+        const mine = m.team === this.team;
+        this._toast(`${mine ? 'We' : 'Enemy'} captured ${ZONE_LETTERS[m.z]}`);
+        if (mine && this.myZone === m.z && !this.ctx.peek('player')?.dead) {
+          this.ctx.events.emit('score:objective', { label: 'Flag captured', xp: 150 });
+        }
+        break;
+      }
+      case 'hpmove':
+        this._toast(`Hardpoint moved to ${ZONE_LETTERS[m.z]}`);
+        break;
+      case 'infected':
+        if (m.id === this.myId) {
+          this._toast(m.first ? 'You are patient zero — infect them all' : 'You have been infected');
+        } else this._toast(`${m.name} ${m.first ? 'is patient zero' : 'was infected'}`);
+        break;
       case 'untag':
         this._onUntag(m);
         break;
@@ -192,6 +238,8 @@ export class MultiplayerSystem {
   }
 
   _teamLabel() {
+    if (this.match?.mode === 'inf') return this.team === 'blue' ? 'You are INFECTED' : 'Survive';
+    if (this.match?.mode === 'gun') return 'Every kill upgrades your weapon';
     return this.team === 'red' ? 'You are RED' : this.team === 'blue' ? 'You are BLUE' : 'Every soldier for themselves';
   }
 
@@ -377,6 +425,8 @@ export class MultiplayerSystem {
   update(dt, ctx) {
     if (!this.enabled || this.status !== 'online') return;
     const p = ctx.peek('player');
+    this._updateZones(ctx, p);
+    this._updateWeaponLock(ctx);
     // tags: spin, bob, pick up
     if (this.tags.size && p) {
       const t = ctx.time.elapsed;
@@ -405,8 +455,127 @@ export class MultiplayerSystem {
       f: Math.min(8, this.shots),
       d: !!p.dead,
       pr: (p.health?.protection ?? 0) > 0,
+      z: this.myZone,
     });
     this.shots = 0;
+  }
+
+  /* ---------------------------------------------------- objective modes -- */
+  _ensureZones(ctx) {
+    if (this.zones) return this.zones;
+    const world = ctx.peek('world');
+    const sp = world?.spawnPoints;
+    if (!sp?.length) return null;
+    const idx = ZONE_SPAWNS[ctx.config.map] ?? [0, Math.floor(sp.length / 2), sp.length - 1];
+    const geo = new THREE.RingGeometry(ZONE_R - 0.3, ZONE_R, 56);
+    geo.rotateX(-Math.PI / 2);
+    this.zones = idx.map((i, k) => {
+      const pos = sp[Math.min(i, sp.length - 1)].position.clone();
+      const mat = new THREE.MeshBasicMaterial({ color: TEAM_COL.none, transparent: true, opacity: 0.75, depthWrite: false, side: THREE.DoubleSide });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.userData.owNoPrepass = true;
+      mesh.position.copy(pos).y += 0.06;
+      mesh.visible = false;
+      ctx.scene.add(mesh);
+      return { pos, mesh, letter: ZONE_LETTERS[k] };
+    });
+    return this.zones;
+  }
+
+  /** Zone membership, ring colours, world markers and the capture prompt. */
+  _updateZones(ctx, p) {
+    const m = this.match;
+    const mode = m?.mode;
+    const ui = ctx.peek('ui');
+    const active = (mode === 'dom' || mode === 'hp') && m.state === 'playing';
+    const zones = active ? this._ensureZones(ctx) : this.zones;
+    this.myZone = -1;
+    if (!zones) return;
+    if (!active) {
+      if (this._zonesShown) {
+        for (const z of zones) z.mesh.visible = false;
+        ui?.setObjectives?.([]);
+        this._zonesShown = false;
+      }
+      this._clearPrompt(ui);
+      return;
+    }
+    this._zonesShown = true;
+    const f = p?.feetPosition;
+    const objs = this._objs ?? (this._objs = []);
+    objs.length = 0;
+    const pulse = 0.55 + 0.35 * Math.sin(ctx.time.elapsed * 5);
+    zones.forEach((z, i) => {
+      let owner = 'none', state = 'NEUTRAL', show = true, prog = 0, capTeam = 'none';
+      if (mode === 'dom') {
+        const zi = m.zones?.[i] ?? { o: 'none', c: 'none', p: 0 };
+        owner = zi.o;
+        prog = zi.p;
+        capTeam = zi.c;
+        state = owner === 'none' ? 'NEUTRAL' : owner === this.team ? 'OURS' : 'ENEMY';
+      } else {
+        show = m.hp === i;
+        owner = m.hpo ?? 'none';
+        state = owner === 'none' ? 'HARDPOINT' : owner === 'contested' ? 'CONTESTED' : owner === this.team ? 'HOLDING' : 'ENEMY HOLDS';
+      }
+      z.mesh.visible = show;
+      if (!show) return;
+      z.mesh.material.color.setHex(TEAM_COL[owner] ?? TEAM_COL.none);
+      z.mesh.material.opacity = prog > 0 || owner === 'contested' ? pulse : 0.75;
+      objs.push({ position: z.pos, label: z.letter, name: state });
+      if (f && !p.dead && Math.hypot(f.x - z.pos.x, f.z - z.pos.z) < ZONE_R && Math.abs(f.y - z.pos.y) < 3) {
+        this.myZone = i;
+        z._prog = prog;
+        z._capTeam = capTeam;
+        z._owner = owner;
+      }
+    });
+    ui?.setObjectives?.(objs);
+    // prompt while standing in a zone
+    if (this.myZone >= 0 && ui?.setPrompt) {
+      const z = zones[this.myZone];
+      let text, progress;
+      if (mode === 'dom') {
+        if (z._owner === this.team && !(z._prog > 0)) text = 'Securing';
+        else if (z._capTeam === this.team || z._prog === 0) {
+          text = 'Capturing';
+          progress = z._prog;
+        } else {
+          text = 'Neutralising';
+          progress = 1 - z._prog;
+        }
+      } else text = z._owner === 'contested' ? 'Contested' : 'Holding hardpoint';
+      ui.setPrompt({ key: z.letter, text, sub: mode === 'hp' ? `moves in ${m.hpLeft ?? 0}s` : '', progress });
+      this._prompting = true;
+    } else this._clearPrompt(ui);
+  }
+
+  _clearPrompt(ui) {
+    if (!this._prompting) return;
+    this._prompting = false;
+    ui?.clearPrompt?.();
+  }
+
+  /** Gun Game and Infected decide the weapon for us. */
+  _updateWeaponLock(ctx) {
+    const wp = ctx.peek('weapons');
+    if (!wp?.lockWeapon) return;
+    const mode = this.match?.mode;
+    let id = null;
+    if (mode === 'gun') {
+      const k = this.scores.find((r) => r.id === this.myId)?.k ?? 0;
+      const tier = Math.min(GUN_LADDER.length - 1, Math.floor(k / GUN_STEP));
+      id = GUN_LADDER[tier];
+      if (tier !== this.gunTier) {
+        if (this.gunTier >= 0 && tier > this.gunTier) {
+          const left = GUN_STEP * (GUN_LADDER.length) - k;
+          this._toast(`${wp.states.get(id)?.def?.label ?? id} — ${left} kill${left === 1 ? '' : 's'} to win`);
+        }
+        this.gunTier = tier;
+      }
+    } else if (mode === 'inf' && this.team === 'blue') id = 'smg';
+    wp.lockWeapon(id);
+    if (id && wp.activeId !== id && !wp._switchTo) wp.setWeapon(id);
   }
 
   /* ---------------------------------------------------------------- hud -- */
@@ -423,13 +592,19 @@ export class MultiplayerSystem {
       .owmp .tm .red{background:#7a1f1acc}.owmp .tm .blue{background:#1f3f7acc}
       .owmp .tm .mine{outline:1px solid #ffcf5a}
       .owmp .st{color:#ff8a7a;letter-spacing:.2em;font-size:11px;margin-top:4px}
+      .owmp .zn{display:flex;gap:4px;margin-bottom:4px}
+      .owmp .zn b{flex:1;text-align:center;padding:2px 0;font:700 14px/1.3 "Oswald",sans-serif;background:#100c0d99;border-bottom:3px solid #e9e4dc55}
+      .owmp .zn b.red{border-color:#d6453a}.owmp .zn b.blue{border-color:#4a86e0}.owmp .zn b.contested{border-color:#ffc23a}
+      .owmp .zn b.cap{animation:owzn .6s ease-in-out infinite alternate}
+      @keyframes owzn{to{background:#3a2e2acc}}
+      .owmp .zn span{flex:1;padding:2px 8px;background:#100c0d99;font-size:11px;letter-spacing:.16em}
       .owmp-toast{position:fixed;left:50%;top:18%;transform:translateX(-50%);z-index:20;pointer-events:none;
       font:600 13px/1 "Barlow",Arial,sans-serif;letter-spacing:.2em;color:#e9e4dc;text-shadow:0 1px 4px #000;
       opacity:0;transition:opacity .3s}`;
     document.head.appendChild(s);
     this.hud = document.createElement('div');
     this.hud.className = 'owmp';
-    this.hud.innerHTML = `<div class="h"><span class="md">MULTIPLAYER</span><span>K / D · TAB</span></div><div class="tmw"></div><div class="list"></div><div class="st"></div>`;
+    this.hud.innerHTML = `<div class="h"><span class="md">MULTIPLAYER</span><span>K / D · TAB</span></div><div class="tmw"></div><div class="znw"></div><div class="list"></div><div class="st"></div>`;
     document.body.appendChild(this.hud);
     this.toastEl = document.createElement('div');
     this.toastEl.className = 'owmp-toast';
@@ -452,12 +627,22 @@ export class MultiplayerSystem {
     if (!this.hud) return;
     const m = this.match;
     const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
-    const label = { ffa: 'FREE FOR ALL', tdm: 'TEAM DEATHMATCH', kc: 'KILL CONFIRMED' }[m?.mode] ?? 'MULTIPLAYER';
-    this.hud.querySelector('.md').textContent = `${label} · ${m?.limit ?? ''}`;
-    const teams = m && m.mode !== 'ffa';
+    const label = (MODE_LABEL[m?.mode] ?? 'Multiplayer').toUpperCase();
+    const roomTag = this.ctx.config.mpRoom ? ` · ROOM ${this.ctx.config.mpRoom}` : '';
+    this.hud.querySelector('.md').textContent = (m?.limit ? `${label} · ${m.limit}` : label) + roomTag;
+    const teams = m && m.mode !== 'ffa' && m.mode !== 'gun';
+    const inf = m?.mode === 'inf';
+    const [rl, bl] = inf ? ['SURVIVORS', 'INFECTED'] : ['RED', 'BLUE'];
     this.hud.querySelector('.tmw').innerHTML = teams
-      ? `<div class="tm"><span class="red${this.team === 'red' ? ' mine' : ''}">RED ${m.teams?.red ?? 0}</span><span class="blue${this.team === 'blue' ? ' mine' : ''}">BLUE ${m.teams?.blue ?? 0}</span></div>`
+      ? `<div class="tm"><span class="red${this.team === 'red' ? ' mine' : ''}">${rl} ${m.teams?.red ?? 0}</span><span class="blue${this.team === 'blue' ? ' mine' : ''}">${bl} ${m.teams?.blue ?? 0}</span></div>`
       : '';
+    let zn = '';
+    if (m?.mode === 'dom' && m.zones) {
+      zn = `<div class="zn">${m.zones.map((z, i) => `<b class="${z.o}${z.p > 0 ? ' cap' : ''}">${ZONE_LETTERS[i]}</b>`).join('')}</div>`;
+    } else if (m?.mode === 'hp' && m.hp !== undefined) {
+      zn = `<div class="zn"><b class="${m.hpo ?? 'none'}">${ZONE_LETTERS[m.hp]}</b><span>MOVES IN ${m.hpLeft ?? 0}s</span></div>`;
+    }
+    this.hud.querySelector('.znw').innerHTML = zn;
     const rows = [...this.scores].sort((a, b) => b.k - a.k || a.d - b.d).slice(0, 6);
     this.hud.querySelector('.list').innerHTML = rows
       .map((r) => `<div class="r ${r.team}${r.id === this.myId ? ' me' : ''}"><span>${esc(r.name)}</span><span>${r.k} / ${r.d}</span></div>`)
@@ -485,5 +670,6 @@ export class MultiplayerSystem {
     this.toastEl?.remove();
     for (const id of [...this.remotes.keys()]) this._removeRemote(id);
     for (const id of [...this.tags.keys()]) this._removeTag(id);
+    for (const z of this.zones ?? []) z.mesh.parent?.remove(z.mesh);
   }
 }

@@ -3,6 +3,7 @@ import {
 } from '../game/profile.js';
 import { ACTIONS as ACTIONS_DEFAULT } from '../core/input.js';
 import { MenuMusic } from '../audio/menumusic.js';
+import { mpInfoUrl, cleanRoom, newRoomCode } from '../net/endpoint.js';
 /**
  * Pre-boot graphics picker.
  *
@@ -354,6 +355,11 @@ const MENU_CSS = `
   font:700 14px/1 "Oswald","Arial Narrow",sans-serif;letter-spacing:.2em;text-transform:uppercase;margin-bottom:10px}
 .owl .go:hover{background:#c93b30}
 .owl .srv{font-size:12px;color:#9fd8a0;margin:-6px 0 12px;letter-spacing:.04em}
+.owl .owl-room{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+.owl .owl-room input{flex:1 1 120px;margin:0;text-transform:uppercase;letter-spacing:.22em;font-weight:700}
+.owl .owl-room button{flex:0 1 auto;padding:8px 12px;background:#1c1517;border:1px solid #3a2e2a;border-radius:3px;color:#d8d2c8;
+  cursor:pointer;font:600 12px/1.2 "Barlow",sans-serif;letter-spacing:.06em;max-width:100%;overflow-wrap:anywhere}
+.owl .owl-room button:hover{border-color:#e0a640;color:#fff}
 .owl .tabs{display:flex;gap:2px;margin-bottom:14px;border-bottom:1px solid #3a2e2a}
 .owl .tabs button{background:none;border:0;color:#9d9285;padding:8px 10px;cursor:pointer;font:600 12px/1 "Barlow",sans-serif;letter-spacing:.18em;
   text-transform:uppercase;border-bottom:2px solid transparent;margin-bottom:-1px}
@@ -396,6 +402,10 @@ const MODES_UI = [
   { id: 'ffa', name: 'Free for All' },
   { id: 'tdm', name: 'Team Deathmatch' },
   { id: 'kc', name: 'Kill Confirmed' },
+  { id: 'dom', name: 'Domination' },
+  { id: 'hp', name: 'Hardpoint' },
+  { id: 'inf', name: 'Infected' },
+  { id: 'gun', name: 'Gun Game' },
 ];
 const XH_ICON = {
   classic: '<svg viewBox="0 0 22 22"><path d="M11 2v6M11 14v6M2 11h6M14 11h6" stroke="#fff" stroke-width="2"/><circle cx="11" cy="11" r="1.3" fill="#fff"/></svg>',
@@ -499,11 +509,17 @@ export function chooseQuality() {
       <div class="srv"></div>
       <div class="lbl">YOUR NAME</div>
       <input class="owl-name" type="text" maxlength="16" autocomplete="off" spellcheck="false" placeholder="Player">
+      <div class="lbl">ROOM CODE <span style="color:#7d7266">(blank = public match · share a code to play with friends)</span></div>
+      <div class="owl-room">
+        <input class="owl-name owl-roomin" type="text" maxlength="8" autocomplete="off" spellcheck="false" placeholder="PUBLIC">
+        <button type="button" class="owl-new">New private room</button>
+        <button type="button" class="owl-copy">Copy invite link</button>
+      </div>
       <div class="lbl">MAP · MODE <span style="color:#7d7266">(used when you start a new match)</span></div>
       ${mapCards('mp-maps')}
       <div class="seg mp-modes">${MODES_UI.map((m) => `<button type="button" data-mode="${m.id}">${m.name}</button>`).join('')}</div>
       <button type="button" class="go owl-join">Join match</button>
-      <p class="owl-hint">Same Wi-Fi: the host runs <b>npm run host</b>. Anywhere: the host runs <b>npm run online</b> and shares the link it prints.</p>
+      <p class="owl-hint">Make a private room, press <b>Copy invite link</b> and send it to your friends — anyone with the code joins your match.</p>
     </div>
 
     <div class="panel" data-p="loadout">
@@ -617,19 +633,61 @@ export function chooseQuality() {
   }));
   syncModes();
 
-  // what is running on the server right now
+  // ---- room code -----------------------------------------------------------
+  const roomIn = root.querySelector('.owl-roomin');
+  const urlRoom = cleanRoom(new URLSearchParams(location.search).get('room'));
+  roomIn.value = urlRoom;
+  const room = () => cleanRoom(roomIn.value);
+  root.querySelector('.owl-new').addEventListener('click', () => {
+    roomIn.value = newRoomCode();
+    refreshInfo();
+  });
+  const copyBtn = root.querySelector('.owl-copy');
+  copyBtn.addEventListener('click', async () => {
+    if (!room()) roomIn.value = newRoomCode();
+    const link = `${location.origin}${location.pathname}?room=${room()}`;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(link);
+      ok = true;
+    } catch {}
+    copyBtn.textContent = ok ? 'Copied!' : link;
+    setTimeout(() => (copyBtn.textContent = 'Copy invite link'), ok ? 1800 : 8000);
+    refreshInfo();
+  });
+  let roomT;
+  roomIn.addEventListener('input', () => {
+    clearTimeout(roomT);
+    roomT = setTimeout(refreshInfo, 400);
+  });
+
+  // what is running on the server right now (in the chosen room)
   const srv = root.querySelector('.srv');
-  fetch('/mp/info', { cache: 'no-store' })
-    .then((r) => (r.ok ? r.json() : null))
-    .then((info) => {
-      if (!info) return;
-      if (info.players > 0) {
-        const mode = MODES_UI.find((m) => m.id === info.mode)?.name ?? info.mode;
-        const map = MAPS.find((m) => m.id === info.map)?.name ?? info.map;
-        srv.textContent = `● ${info.players} playing ${mode} on ${map} — you'll join that match`;
-      } else srv.textContent = '● Server online · nobody playing yet — you pick the map and mode';
-    })
-    .catch(() => {});
+  let infoSeq = 0;
+  function refreshInfo() {
+    const seq = ++infoSeq;
+    const code = room();
+    const where = code ? `Room ${code}` : 'Public match';
+    srv.textContent = '● Checking the server…';
+    // a free-plan server sleeps when idle; the first request wakes it
+    const slow = setTimeout(() => seq === infoSeq && (srv.textContent = '● Waking up the server — this can take up to a minute…'), 3000);
+    fetch(mpInfoUrl(code), { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((info) => {
+        if (seq !== infoSeq) return;
+        if (!info) throw new Error('no info');
+        if (info.players > 0) {
+          const mode = MODES_UI.find((m) => m.id === info.mode)?.name ?? info.mode;
+          const map = MAPS.find((m) => m.id === info.map)?.name ?? info.map;
+          srv.textContent = `● ${where} · ${info.players} playing ${mode} on ${map} — you'll join that match`;
+        } else srv.textContent = `● ${where} · nobody here yet — you pick the map and mode`;
+      })
+      .catch(() => seq === infoSeq && (srv.textContent = '● Multiplayer server unreachable right now'))
+      .finally(() => clearTimeout(slow));
+  }
+  refreshInfo();
+  // opened from an invite link: go straight to the multiplayer panel
+  if (urlRoom) showPanel('mp');
 
   // ---- loadout -------------------------------------------------------------
   root.querySelectorAll('.skin:not(.lock)').forEach((b) =>
@@ -748,6 +806,7 @@ export function chooseQuality() {
     api.playerName = name;
     api.map = mpMap;
     api.mpMode = mpMode;
+    api.mpRoom = room();
     go();
   };
   root.querySelector('.owl-join').addEventListener('click', join);
