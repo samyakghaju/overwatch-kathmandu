@@ -12,6 +12,11 @@
  *   slide burst       290 u/s  -> 8.84 m/s, ~0.9 s to bleed out
  *   stance change      ~0.2 s  crouch<->stand, ~0.75 s to/from prone
  *
+ * FEEL PASS: speeds stay at the MW calibration above; the *feedback* (view bob,
+ * landing dip, strafe roll, sprint/slide FOV kick, footstep shift) is pushed
+ * ~30 % past it, and slides trigger from a run (not only a sprint) with a
+ * shorter cooldown, so movement reads clearly on screen.
+ *
  * Gravity comes from UNITS.gravity (-20.6 m/s^2) so the jump arc matches the
  * rest of the game's physics rather than a private constant.
  */
@@ -89,7 +94,7 @@ export const MOVE = {
   sprintStartDelay: 0.05,
 
   slide: {
-    entrySpeed: 8.84,
+    entrySpeed: 9.4,
     /** Never slower than this on entry, so a slide always feels like a burst. */
     minEntry: 6.2,
     /** Speed at which the slide gives up and becomes a crouch walk. */
@@ -102,8 +107,8 @@ export const MOVE = {
      */
     drag: 0.75,
     brake: 0.85,
-    cooldown: 0.55,
-    minSpeedToStart: 5.2,
+    cooldown: 0.4,
+    minSpeedToStart: 4.4, // was 5.2: slide straight out of a normal run, not only a sprint
     /** Steering authority while sliding — enough to curve, not to turn around. */
     steer: 2.6,
     /** Downhill acceleration keeps slides alive on ramps. */
@@ -160,11 +165,11 @@ export const CAMERA = {
    * nausea rather than weight.
    */
   bob: {
-    ampX: 0.0165,
-    ampY: 0.0115,
+    ampX: 0.022,
+    ampY: 0.0155,
     ampZ: 0.006,
-    roll: 0.42 * DEG,
-    pitch: 0.16 * DEG,
+    roll: 0.6 * DEG,
+    pitch: 0.22 * DEG,
     speedExp: 0.85,
     speedCap: 1.55,
     adsScale: 0.22,
@@ -173,7 +178,7 @@ export const CAMERA = {
 
   /** Per-footstep vertical micro-shift, on top of the bob. */
   step: {
-    impulse: 0.085, // m/s injected into the landing spring
+    impulse: 0.11, // m/s injected into the landing spring
     freq: 5.4,
     damping: 0.62,
     sprintScale: 1.7,
@@ -181,10 +186,10 @@ export const CAMERA = {
 
   land: {
     /** Fall speed at which a landing starts to register at all. */
-    minSpeed: 2.2,
+    minSpeed: 1.8,
     /** Fall speed that produces a full-strength dip. */
     fullSpeed: 12.5,
-    dipImpulse: 2.35, // m/s into the dip spring
+    dipImpulse: 2.9, // m/s into the dip spring
     pitch: 3.4 * DEG,
     roll: 0.9 * DEG,
     freq: 3.05,
@@ -197,11 +202,11 @@ export const CAMERA = {
 
   /** Lean-into-the-turn. Small; it is felt, not seen. */
   roll: {
-    strafe: 1.05 * DEG,
+    strafe: 1.6 * DEG,
     yawRate: 0.055, // radians of roll per radian/second of yaw
     yawRateMax: 1.5 * DEG,
     tau: 0.11,
-    slide: 5.2 * DEG,
+    slide: 6.5 * DEG,
     air: 0.9 * DEG,
   },
 
@@ -238,9 +243,9 @@ export const CAMERA = {
 
   fov: {
     /** Multipliers on config.fov. */
-    sprint: 1.055,
-    tacSprint: 1.1,
-    slide: 1.085,
+    sprint: 1.075,
+    tacSprint: 1.12,
+    slide: 1.11,
     air: 1.015,
     /** Time constants — ADS must be crisp, sprint can breathe. */
     adsTau: 0.052,

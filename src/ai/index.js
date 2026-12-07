@@ -504,6 +504,12 @@ export class AiSystem {
     return this.ctx.peek('world')?.groundHeight?.(x, z) ?? 0;
   }
 
+  /** True while the player's weapon is mid-reload (enemies push on it). */
+  playerReloading() {
+    if (this.ctx.config.mode === 'mp') return false;
+    return !!this.ctx.peek('weapons')?.reloading;
+  }
+
   /** The player's chest position, however the player system exposes itself. */
   playerPosition(out) {
     const p = this.ctx.peek('player');
@@ -1034,8 +1040,17 @@ uniform float uAuraT;`)
     } else {
       a.position.lerp(n.pos, k);
     }
-    const moved = Math.hypot(a.position.x - px, a.position.z - pz) / Math.max(dt, 1e-4);
+    const mx = a.position.x - px, mz = a.position.z - pz;
+    const moved = Math.hypot(mx, mz) / Math.max(dt, 1e-4);
     a.speed += (Math.min(7, moved) - a.speed) * Math.min(1, dt * 10);
+    // travel direction, so the legs strafe / backpedal under a chest that
+    // follows the remote player's view (agent._drive reads _steer)
+    if (moved > 0.3) {
+      const d = Math.hypot(mx, mz);
+      a._steer.x += (mx / d - a._steer.x) * Math.min(1, dt * 10);
+      a._steer.z += (mz / d - a._steer.z) * Math.min(1, dt * 10);
+      a._steer.y = 0;
+    }
     let dy = n.yaw + Math.PI - a.yaw;
     dy = Math.atan2(Math.sin(dy), Math.cos(dy));
     a.yaw += dy * k;
